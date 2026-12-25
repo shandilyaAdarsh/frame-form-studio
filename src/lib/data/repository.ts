@@ -1,4 +1,5 @@
 import fs from "fs/promises";
+import os from "os";
 import path from "path";
 import crypto from "crypto";
 import type {
@@ -16,17 +17,45 @@ import { createSupabaseAdminClient } from "@/lib/supabase/server";
 import { getBackendMode } from "@/lib/supabase/config";
 
 const LOCAL_STORE_PATH = path.join(process.cwd(), ".data", "store.json");
+const TMP_STORE_PATH = path.join(os.tmpdir(), "frame-form-studio-data", "store.json");
+
+const globalForStore = globalThis as typeof globalThis & {
+  __frameStudioStoreCache?: StudioStore;
+  __frameStudioStorePath?: string;
+};
+
+function isReadonlyDeployEnv(): boolean {
+  return Boolean(
+    process.env.VERCEL ||
+      process.env.AWS_LAMBDA_FUNCTION_NAME ||
+      process.env.NOW_REGION
+  );
+}
+
+function resolveStorePath(): string {
+  if (globalForStore.__frameStudioStorePath) {
+    return globalForStore.__frameStudioStorePath;
+  }
+  const resolved = process.env.FRAME_STORE_PATH
+    ? path.resolve(process.env.FRAME_STORE_PATH)
+    : isReadonlyDeployEnv()
+      ? TMP_STORE_PATH
+      : LOCAL_STORE_PATH;
+  globalForStore.__frameStudioStorePath = resolved;
+  return resolved;
+}
 
 function cloneSeed(): StudioStore {
   return JSON.parse(JSON.stringify(SEED_STORE)) as StudioStore;
 }
 
 async function readLocalStore(): Promise<StudioStore> {
+  const storePath = resolveStorePath();
   try {
-    const raw = await fs.readFile(LOCAL_STORE_PATH, "utf8");
+    const raw = await fs.readFile(storePath, "utf8");
     const parsed = JSON.parse(raw) as Partial<StudioStore>;
     const seed = cloneSeed();
-    return {
+    const store: StudioStore = {
       projects: Array.isArray(parsed.projects) ? parsed.projects : seed.projects,
       services: Array.isArray(parsed.services) ? parsed.services : seed.services,
       enquiries: Array.isArray(parsed.enquiries) ? parsed.enquiries : [],
@@ -34,19 +63,35 @@ async function readLocalStore(): Promise<StudioStore> {
         ? { ...seed.site_settings, ...parsed.site_settings }
         : seed.site_settings,
     };
+    globalForStore.__frameStudioStoreCache = store;
+    return store;
   } catch {
+    if (globalForStore.__frameStudioStoreCache) {
+      return globalForStore.__frameStudioStoreCache;
+    }
     const seed = cloneSeed();
+    globalForStore.__frameStudioStoreCache = seed;
     await writeLocalStore(seed);
     return seed;
   }
 }
 
 async function writeLocalStore(store: StudioStore): Promise<void> {
-  const dir = path.dirname(LOCAL_STORE_PATH);
-  await fs.mkdir(dir, { recursive: true });
-  const tempPath = `${LOCAL_STORE_PATH}.${crypto.randomUUID()}.tmp`;
-  await fs.writeFile(tempPath, JSON.stringify(store, null, 2), "utf8");
-  await fs.rename(tempPath, LOCAL_STORE_PATH);
+  globalForStore.__frameStudioStoreCache = store;
+  const candidatePaths = Array.from(new Set([resolveStorePath(), TMP_STORE_PATH]));
+  for (const targetPath of candidatePaths) {
+    try {
+      const dir = path.dirname(targetPath);
+      await fs.mkdir(dir, { recursive: true });
+      const tempPath = `${targetPath}.${crypto.randomUUID()}.tmp`;
+      await fs.writeFile(tempPath, JSON.stringify(store, null, 2), "utf8");
+      await fs.rename(tempPath, targetPath);
+      globalForStore.__frameStudioStorePath = targetPath;
+      return;
+    } catch {
+      // Read-only filesystem (such as /var/task on Vercel) — try tmpdir or keep in-memory cache
+    }
+  }
 }
 
 export function getRepositoryMode(): BackendMode {
